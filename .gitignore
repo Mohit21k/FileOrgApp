@@ -1,0 +1,9 @@
+venv/
+__pycache__/
+*.pyc
+logs/
+history.db
+db/history.db
+.DS_Store
+scratch/
+test_watch/
