@@ -4,6 +4,7 @@ import yaml
 import rumps
 import threading
 import queue
+import subprocess
 from pathlib import Path
 
 from db.history import HistoryDB
@@ -32,15 +33,35 @@ def run_batch_existing(folders: list[str], file_mover: FileMover):
                  file_mover.process_file(filepath)
     print("Batch processing complete.")
 
+def open_folder_picker(prompt="Select a folder for this category"):
+    """
+    Triggers a native macOS folder picker using AppleScript.
+    This is called from a background thread to avoid hanging the UI.
+    """
+    # Simple choose folder command often works best for background processes
+    script = f'set theFolder to choose folder with prompt "{prompt}"\nPOSIX path of theFolder'
+    try:
+        print(f"DEBUG: Opening folder picker for prompt: {prompt}")
+        res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+        if res.returncode == 0:
+            path = res.stdout.strip()
+            if path:
+                # Use the folder name as the category name
+                name = os.path.basename(path.rstrip('/'))
+                return {"name": name, "path": path}
+        else:
+            print(f"Folder picker cancelled or failed: {res.stderr}")
+    except Exception as e:
+        print(f"Error opening folder picker: {e}")
+    return None
+
 def show_confirmation_dialog_proxy(filename, predicted_category):
     """
     Proxies the confirmation dialog request to the main thread.
-    This is necessary because macOS UI elements must be created on the main thread.
     """
     result_event = threading.Event()
-    result_container = {"category": None}
+    result_container = {"result": None}
     
-    # Put the request into the queue for the main thread to pick up
     ui_queue.put({
         "filename": filename,
         "predicted_category": predicted_category,
@@ -48,9 +69,14 @@ def show_confirmation_dialog_proxy(filename, predicted_category):
         "result": result_container
     })
     
-    # Wait for the main thread to process the request
     result_event.wait()
-    return result_container["category"]
+    res = result_container["result"]
+    
+    # If the user requested to pick a folder, handle it here in the background thread
+    if res == "__OPEN_FOLDER_PICKER__":
+        return open_folder_picker(f"Select the correct folder for '{filename}'")
+        
+    return res
 
 def _actual_show_dialog(filename, predicted_category):
     """The actual rumps UI call, must be run on main thread."""
@@ -60,21 +86,13 @@ def _actual_show_dialog(filename, predicted_category):
             message=f"AI suggests moving '{filename}' to '{predicted_category}'.\n\nProceed?",
             ok="Yes",
             cancel="Skip",
-            other="Wrong Category"
+            other="Select Folder..."
         )
         
         if response == 1: # OK/Yes
             return predicted_category
-        elif response == -1: # Other/Wrong Category
-            window = rumps.Window(
-                message=f"Enter the correct category for '{filename}':",
-                title="AI Correction",
-                default_text=predicted_category,
-                cancel=True
-            )
-            win_res = window.run()
-            if win_res.clicked:
-                return win_res.text.strip()
+        elif response == -1: # Other/Select Folder...
+            return "__OPEN_FOLDER_PICKER__"
     except Exception as e:
         print(f"Error showing dialog: {e}")
     return None
@@ -109,9 +127,7 @@ def main():
         categories=categories
     )
 
-    # Use the proxy function for confirmation
     mover = FileMover(config, db, classifier, confirmation_callback=show_confirmation_dialog_proxy)
-
     folders_to_watch = config.get("watcher", {}).get("folders", [])
 
     # Setup Watcher
@@ -121,7 +137,6 @@ def main():
     watcher.start()
 
     if args.run_existing:
-        # Run batch in a thread so it doesn't block UI startup
         threading.Thread(target=run_batch_existing, args=(folders_to_watch, mover), daemon=True).start()
 
     # Create the Menu Bar Application
@@ -130,22 +145,16 @@ def main():
             super(FileOrganizerApp, self).__init__("🤖")
             self.menu = ["Manual Sweep", "Undo Last Action"]
             
-            # Start a timer to check for UI requests from background threads
-            # Checks every 1 second
+            # Timer to check for UI requests from background threads
             self.ui_timer = rumps.Timer(self.check_ui_queue, 1)
             self.ui_timer.start()
 
         def check_ui_queue(self, _):
             """Checks if any background thread requested a dialog."""
             try:
-                # Try to get a request without blocking the main loop
                 request = ui_queue.get_nowait()
-                
-                # Show the dialog (this blocks the main thread, which is fine for alerts)
                 res = _actual_show_dialog(request['filename'], request['predicted_category'])
-                
-                # Store result and signal the waiting thread
-                request['result']['category'] = res
+                request['result']['result'] = res
                 request['event'].set()
                 ui_queue.task_done()
             except queue.Empty:

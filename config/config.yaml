@@ -14,7 +14,8 @@ categories:
 classifier:
   provider: "ollama"
   ollama_url: "http://localhost:11434/api/generate"
-  # Common locally run models: llama3, mistral, or phi3
+  # Battery/Memory optimized models: phi3 (3B), mistral:7b-instruct-v0.2-q4_K_M
+  # Default: llama3 (8B)
   model: "llama3" 
   
 system:

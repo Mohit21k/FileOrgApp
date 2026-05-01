@@ -2,6 +2,7 @@ import os
 import shutil
 import time
 import gc
+import yaml
 from pathlib import Path
 from utils.helpers import get_file_hash, extract_text
 from utils.notifications import notify_mac
@@ -33,11 +34,58 @@ class FileMover:
             counter += 1
         return new_filename
 
-    def process_file(self, filepath: str):
-        """Main flow: Hash -> Check Duplicate -> Extract -> Classify -> [Ask] -> Move -> Log/Learn."""
-        # Add slight delay to ensure file write is finished (basic debounce)
-        time.sleep(1)
+    def add_category(self, name: str, path: str):
+        """Adds a new category to the config and categories_map."""
+        if name in self.categories_map and self.categories_map[name] == path:
+            return
+            
+        print(f"Adding/Updating category: {name} -> {path}")
+        self.categories_map[name] = path
         
+        if name not in self.classifier.categories:
+            self.classifier.categories.append(name)
+            
+        script_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        config_path = os.path.join(script_dir, "config/config.yaml")
+        try:
+            with open(config_path, 'r') as f:
+                current_config = yaml.safe_load(f)
+            
+            if 'categories' not in current_config:
+                current_config['categories'] = {}
+                
+            home = os.path.expanduser("~")
+            portable_path = path.replace(home, "~") if path.startswith(home) else path
+            current_config['categories'][name] = portable_path
+            
+            with open(config_path, 'w') as f:
+                yaml.dump(current_config, f, default_flow_style=False)
+        except Exception as e:
+            print(f"Failed to update config file: {e}")
+
+    def process_file(self, filepath: str):
+        """Main flow with optimizations for memory and stabilization."""
+        if not os.path.exists(filepath):
+            return
+
+        # Optimization: More frequent but shorter stabilization check
+        last_size = -1
+        stable_count = 0
+        for _ in range(30): # Up to 15 seconds
+            try:
+                current_size = os.path.getsize(filepath)
+                if current_size == last_size and current_size > 0:
+                    stable_count += 1
+                else:
+                    stable_count = 0
+                
+                if stable_count >= 3: # Stable for 1.5 seconds
+                    break
+                last_size = current_size
+            except:
+                pass
+            time.sleep(0.5)
+
         if not os.path.exists(filepath):
             return
 
@@ -46,77 +94,67 @@ class FileMover:
         # 1. Hashing and duplicate check
         file_hash = get_file_hash(filepath)
         if self.db.hash_exists(file_hash):
-            print(f"[{filename}] Duplicate file detected based on contents. Skipping move.")
+            print(f"[{filename}] Duplicate file detected. Skipping.")
             return
 
-        # 2. Extract content
-        print(f"[{filename}] Extracting text...")
+        # 2. Extract content (Lazy loaded)
+        print(f"[{filename}] Extracting content...")
         content_snippet = extract_text(filepath)
         
-        # 3. Classify with Learning
-        print(f"[{filename}] Fetching historical examples for learning...")
+        # 3. Classify
         examples = self.db.get_training_examples(limit=5)
-        
-        print(f"[{filename}] Classifying with Ollama...")
         category = self.classifier.classify(filename, content_snippet, examples=examples)
-        print(f"[{filename}] Predicted Category: {category}")
+        print(f"[{filename}] Predicted: {category}")
 
-        # 4. Confirmation Prompt
+        # 4. Confirmation
         if self.ask_before_move and self.confirmation_callback:
-             confirmed_category = self.confirmation_callback(filename, category)
-             if confirmed_category is None:
-                 print(f"[{filename}] Move skipped by user.")
+             confirmed_res = self.confirmation_callback(filename, category)
+             if confirmed_res is None:
+                 print(f"[{filename}] Skipped.")
                  return
-             category = confirmed_category
-             print(f"[{filename}] Final Category: {category}")
+             
+             if isinstance(confirmed_res, dict):
+                 category = confirmed_res['name']
+                 self.add_category(category, confirmed_res['path'])
+             else:
+                 category = confirmed_res
 
         # 5. Move
-        dest_dir = self.categories_map.get(category)
+        dest_dir = self.categories_map.get(category, self.categories_map.get("Misc"))
         if not dest_dir:
-            print(f"[{filename}] Category '{category}' not found, defaulting to Misc.")
-            dest_dir = self.categories_map.get("Misc", os.path.expanduser("~/Documents/Misc"))
+            dest_dir = os.path.expanduser("~/Documents/Misc")
             os.makedirs(dest_dir, exist_ok=True)
-            category = "Misc"
 
         new_filename = self._get_unique_filename(dest_dir, filename)
         dest_path = os.path.join(dest_dir, new_filename)
 
         try:
             shutil.move(filepath, dest_path)
-            print(f"[{filename}] Moved to {dest_path}")
+            print(f"[{filename}] Moved to {category}")
             
             # 6. Log & Learn
             self.db.log_move(new_filename, filepath, dest_path, category, file_hash)
             self.db.add_training_example(filename, content_snippet, category)
-            
             notify_mac("AI File Organizer", f"Sorted '{new_filename}' to {category}")
 
         except Exception as e:
-            print(f"[{filename}] Error moving file: {e}")
+            print(f"[{filename}] Error: {e}")
             
         finally:
-            # Force aggressive garbage collection
+            # Aggressive cleanup for battery/memory
             content_snippet = None
             gc.collect()
+            print(f"[{filename}] Cleanup complete.")
 
     def undo_last_move(self) -> str:
-        """Reverses the last recorded file transfer."""
         record = self.db.get_latest_move()
-        if not record:
-            return "No previous move found."
-            
-        dest_path = record["destination_path"]
-        src_path = record["source_path"]
-        
-        if not os.path.exists(dest_path):
-            return "File no longer exists in destination."
-            
-        # Move back
+        if not record: return "No previous move found."
+        dest_path, src_path = record["destination_path"], record["source_path"]
+        if not os.path.exists(dest_path): return "File no longer exists."
         try:
             shutil.move(dest_path, src_path)
             self.db.delete_log(record["id"])
-            filename = record["filename"]
-            notify_mac("AI File Organizer", f"Reverted '{filename}' back to Downloads")
-            return f"Successfully restored {filename}!"
+            notify_mac("AI File Organizer", f"Reverted '{record['filename']}'")
+            return f"Restored {record['filename']}!"
         except Exception as e:
-            return f"Failed to undo: {e}"
+            return f"Failed: {e}"

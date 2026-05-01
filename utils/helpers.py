@@ -1,6 +1,5 @@
 import hashlib
 import os
-from pypdf import PdfReader
 from typing import Optional
 
 def get_file_hash(filepath: str, block_size: int = 65536) -> str:
@@ -19,13 +18,14 @@ def get_file_hash(filepath: str, block_size: int = 65536) -> str:
 
 def extract_text(filepath: str, max_chars: int = 2000) -> Optional[str]:
     """
-    Extracts text from a file to help with classification.
-    Currently supports .pdf and simple text files.
+    Extracts text from a file. Uses lazy loading to keep background memory low.
     """
     ext = os.path.splitext(filepath)[1].lower()
     
     if ext == '.pdf':
         try:
+            # Lazy load heavy PDF library
+            from pypdf import PdfReader
             reader = PdfReader(filepath)
             text = ""
             for i in range(min(3, len(reader.pages))): # Read up to first 3 pages
@@ -34,10 +34,9 @@ def extract_text(filepath: str, max_chars: int = 2000) -> Optional[str]:
                     text += page_text + " "
             return text[:max_chars].strip()
         except Exception as e:
-            print(f"Error extracting PDF text from {filepath}: {e}")
+            print(f"Error extracting PDF text: {e}")
             return None
             
-            # For common text-based files
     if ext in ['.txt', '.csv', '.md', '.json']:
         try:
             with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
@@ -45,17 +44,16 @@ def extract_text(filepath: str, max_chars: int = 2000) -> Optional[str]:
         except:
             return None
 
-    # For images
     if ext in ['.png', '.jpg', '.jpeg', '.tiff', '.bmp']:
         try:
+            # Lazy load heavy Image/OCR libraries
             from PIL import Image
             import pytesseract
             img = Image.open(filepath)
-            # Read first 2000 characters from image to save time
             text = pytesseract.image_to_string(img)
             return text[:max_chars].strip()
         except Exception as e:
-            print(f"Error extracting image text from {filepath}: {e}")
+            print(f"Error extracting image text: {e}")
             return None
 
     return None
